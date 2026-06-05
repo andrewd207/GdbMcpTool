@@ -1,0 +1,7 @@
+target/
+*.o
+*.ppu
+*.a
+*.compiled
+*.or
+*.rsj

@@ -1,0 +1,82 @@
+= gdb-mcp
+
+A Model Context Protocol server (stdio transport, JSON-RPC 2.0) that
+exposes GNU `gdb` to AI coding assistants such as Claude — in the spirit
+of the sibling `pdrPlugin/pdr-mcp`, but for native binaries.
+
+== Build
+
+Requires FPC 3.2+ and `/usr/bin/gdb`. For Windows binaries, also requires
+`/usr/bin/winedbg` (from Wine).
+
+[source,sh]
+----
+./build.sh
+# produces target/gdb-mcp
+----
+
+== Register with Claude Code
+
+Add to `~/.claude.json`:
+
+[source,json]
+----
+"gdb_mcp": {
+  "type": "stdio",
+  "command": "/home/andrew/Programming/GroupProjects/mcp_gdb/target/gdb-mcp",
+  "args": [],
+  "env": {}
+}
+----
+
+== Tools
+
+`debug_start(binary, args?)`::
+  Launch gdb on `binary`. Returns `session_id` and the startup banner up
+  to the first `(gdb) ` prompt. If `args` is provided, runs
+  `set args <args>` so a later `run` uses them.
+
+`winedbg_start(binary, args?, wineprefix?)`::
+  Launch `winedbg` on a Windows binary and return a `session_id`. The
+  session uses the `Wine-dbg>` prompt for halt detection instead of
+  `(gdb) `; the same `debug_send` / `debug_poll` / `debug_status` /
+  `debug_signal` / `debug_stop` / `debug_stderr` tools work against it.
+  If `wineprefix` is set it is exported as the `WINEPREFIX` environment
+  variable for the child process (overriding any inherited value);
+  otherwise the server's existing `WINEPREFIX` (or Wine's default
+  `~/.wine`) is used. Note: winedbg's command set
+  differs from gdb — there is no `set args` (args are appended to the
+  winedbg command line), and many commands have different names.
+
+`debug_send(session_id, commands[])`::
+  Send an ordered list of gdb commands; each is drained up to the next
+  prompt before the next is issued. Returns concatenated stdout.
+
+`debug_poll(session_id)`::
+  Return any stdout that buffered up since the last call without
+  sending a new command — useful while the inferior is running.
+
+`debug_stderr(session_id)`::
+  Return and clear the per-session stderr buffer. Called when a
+  response is tagged with the `[stderr available]` hint.
+
+`debug_stop(session_id)`::
+  Terminate gdb and free the session.
+
+`list_orphans` / `kill_orphans`::
+  Recover from a crashed server run. `kill_orphans` only kills pids
+  whose `/proc/<pid>/cmdline` confirms they are `/usr/bin/gdb`.
+
+== Architecture
+
+* `Main.pas` — JSON-RPC dispatcher and event loop.
+* `uGdbSession.pas` — `TGdbSession`: TProcess wrapper with separate
+  stdout / stderr buffers, non-blocking drain via `NumBytesAvailable`,
+  and prompt-detection helper.
+
+The main loop polls stdin with a short tick (10 ms). Between ticks it
+pumps every active session so output generated when no MCP request is
+in flight is captured into the per-session buffers rather than lost.
+stderr is kept on its own pipe and own buffer so it can be retrieved
+independently — successful responses append a one-line hint when
+buffered stderr is present, pointing the caller at `debug_stderr`.
