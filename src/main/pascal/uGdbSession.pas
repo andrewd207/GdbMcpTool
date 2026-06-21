@@ -376,8 +376,16 @@ var
   Line: string;
 begin
   if (FProc = nil) or (FProc.Input = nil) then Exit;
+  if not FProc.Running then Exit;
   Line := ALine + LineEnding;
-  FProc.Input.Write(Line[1], Length(Line));
+  { Swallow EPipe / write errors — the caller will see FProc.Running go false
+    on the next Pump and surface a sensible error to the MCP client. }
+  try
+    FProc.Input.Write(Line[1], Length(Line));
+  except
+    on E: Exception do
+      ;
+  end;
 end;
 
 function TGdbSession.WaitForPrompt(TimeoutMs, TickMs: Integer): string;

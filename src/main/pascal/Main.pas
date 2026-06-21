@@ -1019,6 +1019,7 @@ begin
     end;
   end;
 
+  IdNode := nil;
   try
     if not (D is TJSONObject) then
     begin
@@ -1032,6 +1033,8 @@ begin
       Params := Obj.Objects['params']
     else
       Params := nil;
+
+    try
 
     if Method = 'initialize' then
     begin
@@ -1064,6 +1067,15 @@ begin
       { no response }
     else if (Method <> '') and (IdNode <> nil) then
       SendError(IdNode, -32601, 'Method not found: ' + Method);
+
+    except
+      on E: Exception do
+      begin
+        WriteLn(StdErr, '[gdb-mcp] handler ', E.ClassName, ': ', E.Message);
+        if IdNode <> nil then
+          SendError(IdNode, -32000, E.ClassName + ': ' + E.Message);
+      end;
+    end;
   finally
     D.Free;
   end;
@@ -1098,19 +1110,32 @@ begin
   GSessionFile := SessionFileDir + SessionFilePrefix
                 + IntToStr(GetProcessID) + '.txt';
 
+  { Don't let a broken stdout/stdin pipe (Claude disconnects, or a child
+    debugger closes its stdin) kill the server. EPipe will surface as an
+    exception we can catch instead. }
+  FpSignal(SIGPIPE, SignalHandler(SIG_IGN));
+
   try
     while True do
     begin
-      Line := TryReadLine;
-      if Line = #0 + 'EOF' then Break;
-      if Line = '' then
-      begin
-        PumpAll;
-        Sleep(IdleTickMs);
-        Continue;
+      try
+        Line := TryReadLine;
+        if Line = #0 + 'EOF' then Break;
+        if Line = '' then
+        begin
+          PumpAll;
+          Sleep(IdleTickMs);
+          Continue;
+        end;
+        if Trim(Line) <> '' then
+          Dispatch(Line);
+      except
+        on E: Exception do
+          { Survive any handler-level exception (bad JSON, broken pipe to a
+            child debugger, malformed gdb output, etc.). Log to stderr so
+            the failure is visible without taking the server down. }
+          WriteLn(StdErr, '[gdb-mcp] unhandled ', E.ClassName, ': ', E.Message);
       end;
-      if Trim(Line) <> '' then
-        Dispatch(Line);
     end;
   finally
     Cleanup;
