@@ -68,6 +68,8 @@ type
     FBreakAtTick:   QWord;    { send signal when tick >= this; 0 = disabled }
     FBreakAtSignal: Integer;  { signal to send when break fires }
 
+    FLastPromptSeen: Boolean; { did the most recent WaitForPrompt end on a prompt? }
+
     procedure DrainPipe(AStream: TInputPipeStream; var ABuf: string);
     procedure ScanOutput(const AOut: string);
     procedure CheckBreakAt;
@@ -98,8 +100,21 @@ type
       stdout buffer OR until TimeoutMs has elapsed with no new bytes.
       Returns everything that was in the stdout buffer up to (and
       excluding) that trailing prompt. Any bytes past the prompt remain
-      in the buffer. TickMs is the inner sleep granularity. }
+      in the buffer. TickMs is the inner sleep granularity.
+
+      Two independent bounds keep this from ever wedging the caller:
+        - an IDLE bound (min(TimeoutMs, IdleCapMs)): if gdb stops
+          producing output for this long without a prompt, give up.
+        - a HARD wall-clock ceiling (TimeoutMs): even if gdb streams
+          output continuously (e.g. `attach` loading symbols for a huge
+          process), never block longer than this.
+      LastPromptSeen reports whether it actually ended on a prompt. }
     function  WaitForPrompt(TimeoutMs, TickMs: Integer): string;
+
+    { True iff the most recent WaitForPrompt returned because the prompt
+      appeared (rather than timing out or the process dying). Callers use
+      this to avoid firing further commands into a still-busy gdb. }
+    function  LastPromptSeen: Boolean;
 
     { Drain and return the entire stdout buffer (clearing it). }
     function  TakeStdoutAll: string;
@@ -142,6 +157,20 @@ type
 
 implementation
 
+const
+  { WaitForPrompt returns after this long WITHOUT new output even if the
+    hard ceiling is larger — a quiet gdb has almost certainly finished (or
+    is stuck on something we can't see). Keeps the common case snappy while
+    the hard ceiling absorbs legitimately slow, chatty commands. }
+  IdleCapMs = 3000;
+
+  { SendLine polls gdb's stdin for writability before each write so a full
+    pipe (gdb wedged in the kernel and not draining stdin) can never block
+    the single-threaded server. If stdin stays unwritable this long, we give
+    up on the write; the caller sees no prompt come back and surfaces that. }
+  WriteTimeoutMs = 2000;
+  WriteTickMs    = 50;
+
 constructor TGdbSession.Create;
 begin
   inherited Create;
@@ -154,6 +183,7 @@ begin
   FInfDetail    := '';
   FBreakAtTick   := 0;
   FBreakAtSignal := 2;
+  FLastPromptSeen := False;
   FKind          := dkGdb;
   FPrompt        := '(gdb) ';
 end;
@@ -374,29 +404,64 @@ end;
 procedure TGdbSession.SendLine(const ALine: string);
 var
   Line: string;
+  FdH: THandle;
+  PFD: TPollFd;
+  StartTick: QWord;
+  Total, N: Integer;
 begin
   if (FProc = nil) or (FProc.Input = nil) then Exit;
   if not FProc.Running then Exit;
   Line := ALine + LineEnding;
-  { Swallow EPipe / write errors — the caller will see FProc.Running go false
-    on the next Pump and surface a sensible error to the MCP client. }
-  try
-    FProc.Input.Write(Line[1], Length(Line));
-  except
-    on E: Exception do
-      ;
+  FdH  := FProc.Input.Handle;
+  Total := 0;
+  StartTick := GetTickCount64;
+
+  { Bounded, poll-gated write. We never issue a blocking write(): a wedged
+    gdb (e.g. parked in a ptrace attach) that has stopped draining its stdin
+    would otherwise fill the pipe and block the whole server here. POLLOUT
+    guarantees room for at least PIPE_BUF bytes, and our lines are tiny, so
+    the FpWrite below cannot block once poll reports writable. If stdin never
+    becomes writable within WriteTimeoutMs we give up silently — the caller
+    sees no prompt return and surfaces a sensible error to the MCP client. }
+  while Total < Length(Line) do
+  begin
+    if not FProc.Running then Exit;
+    if GetTickCount64 - StartTick >= QWord(WriteTimeoutMs) then Exit;
+
+    PFD.fd      := FdH;
+    PFD.events  := POLLOUT;
+    PFD.revents := 0;
+    if FpPoll(@PFD, 1, WriteTickMs) <= 0 then Continue;   { not writable yet — retry within budget }
+    if (PFD.revents and (POLLERR or POLLHUP or POLLNVAL)) <> 0 then Exit;
+    if (PFD.revents and POLLOUT) = 0 then Continue;
+
+    N := FpWrite(FdH, Line[Total + 1], Length(Line) - Total);
+    if N < 0 then Exit;     { EPIPE / error — caller detects death via IsRunning }
+    if N = 0 then Exit;
+    Inc(Total, N);
   end;
 end;
 
 function TGdbSession.WaitForPrompt(TimeoutMs, TickMs: Integer): string;
 var
-  Elapsed, PromptPos, BeforeLen: Integer;
+  StartTick, LastProgress, Now_: QWord;
+  IdleMs, PromptPos, BeforeLen: Integer;
 begin
-  Result  := '';
-  Elapsed := 0;
+  Result          := '';
+  FLastPromptSeen := False;
   if TickMs <= 0 then TickMs := 5;
+  if TimeoutMs < 0 then TimeoutMs := 0;
 
-  while Elapsed <= TimeoutMs do
+  { Idle bound: give up if gdb goes quiet this long without a prompt.
+    Capped so the common case stays snappy even when a caller passes a large
+    hard ceiling for a legitimately slow command. }
+  IdleMs := TimeoutMs;
+  if IdleMs > IdleCapMs then IdleMs := IdleCapMs;
+
+  StartTick    := GetTickCount64;
+  LastProgress := StartTick;
+
+  while True do
   begin
     BeforeLen := Length(FStdoutBuf);
     Pump;
@@ -411,6 +476,7 @@ begin
         FStdoutBuf := Copy(FStdoutBuf,
                           PromptPos + Length(FPrompt),
                           Length(FStdoutBuf));
+        FLastPromptSeen := True;
         Exit;
       end;
     end;
@@ -423,17 +489,31 @@ begin
       Exit;
     end;
 
-    { If nothing new arrived this tick, sleep; otherwise spin again. }
+    Now_ := GetTickCount64;
+    if Length(FStdoutBuf) > BeforeLen then
+      LastProgress := Now_;
+
+    { Hard wall-clock ceiling: never block longer than this, even if gdb
+      streams output continuously (e.g. attach loading symbols) — this is
+      what stops a busy inferior from wedging the single-threaded server. }
+    if Now_ - StartTick >= QWord(TimeoutMs) then Break;
+    { Idle bound: output has gone quiet without ever reaching a prompt. }
+    if Now_ - LastProgress >= QWord(IdleMs) then Break;
+
+    { Only sleep when nothing new arrived; keep draining while output flows. }
     if Length(FStdoutBuf) = BeforeLen then
-    begin
       Sleep(TickMs);
-      Inc(Elapsed, TickMs);
-    end;
   end;
 
-  { Timeout — flush what we have so the caller still sees it. }
+  { Timed out (idle or hard cap) without a prompt — flush what we have so the
+    caller still sees it. FLastPromptSeen stays False. }
   Result     := FStdoutBuf;
   FStdoutBuf := '';
+end;
+
+function TGdbSession.LastPromptSeen: Boolean;
+begin
+  Result := FLastPromptSeen;
 end;
 
 function TGdbSession.TakeStdoutAll: string;

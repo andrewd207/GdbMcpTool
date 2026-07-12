@@ -12,6 +12,7 @@ program Main;
     debug_start    — launch gdb on a binary, return session_id + banner
     winedbg_start  — launch winedbg (with optional WINEPREFIX) for a Windows binary
     debug_send     — send an ordered list of gdb commands, return output
+    debug_wait     — keep blocking for the prompt after a debug_send timed out
     debug_poll     — return any output that buffered up since the last call
     debug_stderr   — return + clear the stderr buffer for a session
     debug_status   — show inferior run state and elapsed/total time in ms
@@ -46,7 +47,11 @@ const
   WineDbgBin        = '/usr/bin/winedbg';
   SessionFileDir    = '/tmp/';
   SessionFilePrefix = 'gdb-mcp-sessions-';
-  PromptTimeoutMs   = 3000;
+  { Hard wall-clock ceiling for a single WaitForPrompt. WaitForPrompt also
+    applies a shorter idle bound internally, so a quiet gdb returns in ~3 s;
+    this cap only bites when gdb streams output continuously. debug_send lets
+    callers raise it per-call via "timeout_ms" for slow commands like attach. }
+  PromptTimeoutMs   = 10000;
   PromptTickMs      = 5;
   IdleTickMs        = 10;        { stdin-idle pump cadence }
   MaxSessions       = 32;
@@ -316,6 +321,27 @@ end;
 
 { ---------- tool implementations ---------- }
 
+{ Send the settings that keep gdb from ever blocking on an interactive
+  sub-prompt, then drain (and discard) their output. Safe to call on a fresh
+  gdb session; not used for winedbg (different command set). }
+procedure HardenGdb(ASess: TGdbSession);
+const
+  HardenCmds: array[0..3] of string = (
+    'set pagination off',   { no "--Type <return> to continue--" paging }
+    'set confirm off',      { no "y or n?" confirmations (e.g. on attach/kill) }
+    'set height 0',         { unlimited page height — belt-and-braces with pagination }
+    'set width 0'           { don't wrap; avoids odd paging interactions }
+  );
+var I: Integer;
+begin
+  for I := 0 to High(HardenCmds) do
+  begin
+    if not ASess.IsRunning then Exit;
+    ASess.SendLine(HardenCmds[I]);
+    ASess.WaitForPrompt(PromptTimeoutMs, PromptTickMs);
+  end;
+end;
+
 function ToolDebugStart(AArgs: TJSONObject): TJSONObject;
 var
   Binary, ExtraArgs, SID, Banner: string;
@@ -351,6 +377,13 @@ begin
   SessionFileAdd(SID, Sess.Pid, Binary);
 
   Banner := Sess.WaitForPrompt(PromptTimeoutMs, PromptTickMs);
+
+  { Harden the session up front so a complex/verbose command can't wedge gdb
+    on an interactive sub-prompt the prompt matcher doesn't recognise
+    (pagination "--Type <return>--", "[answered Y; ...]" confirmations, wide
+    output paging). Output from these is drained and dropped, not returned. }
+  HardenGdb(Sess);
+
   if ExtraArgs <> '' then
   begin
     Sess.SendLine('set args ' + ExtraArgs);
@@ -415,8 +448,8 @@ end;
 
 function ToolDebugSend(AArgs: TJSONObject): TJSONObject;
 var
-  SID: string;
-  Slot, I: Integer;
+  SID, Cmd: string;
+  Slot, I, Timeout: Integer;
   Cmds: TJSONArray;
   Out_: string;
   Sess: TGdbSession;
@@ -434,6 +467,13 @@ begin
 
   if AArgs.Find('commands') = nil then
     Exit(MakeTextContent('Error: missing required parameter "commands"'));
+
+  { Per-call hard ceiling for each command's prompt wait. Lets slow commands
+    (attach to a big process, expensive symbol lookups) get more headroom
+    without changing the default. }
+  Timeout := AArgs.Get('timeout_ms', PromptTimeoutMs);
+  if Timeout <= 0 then Timeout := PromptTimeoutMs;
+
   Cmds := AArgs.Arrays['commands'];
   Out_ := '';
   for I := 0 to Cmds.Count - 1 do
@@ -443,13 +483,72 @@ begin
       Out_ := Out_ + #10 + '[gdb exited]';
       Break;
     end;
+    Cmd := Cmds.Strings[I];
     { Stamp the run start time before the bytes hit gdb's stdin. }
-    if IsRunCommand(Cmds.Strings[I]) then
+    if IsRunCommand(Cmd) then
       Sess.NotifyRun;
-    Sess.SendLine(Cmds.Strings[I]);
-    Out_ := Out_ + Sess.WaitForPrompt(PromptTimeoutMs, PromptTickMs);
+    Sess.SendLine(Cmd);
+    Out_ := Out_ + Sess.WaitForPrompt(Timeout, PromptTickMs);
+
+    { If gdb didn't return to a prompt, it's still busy (or the inferior is
+      running). Do NOT fire the remaining commands — they'd pile into gdb's
+      stdin and interleave, desyncing every later response. Stop here and hand
+      the caller the recovery levers. }
+    if (not Sess.LastPromptSeen) and Sess.IsRunning then
+    begin
+      Out_ := Out_ + LineEnding + LineEnding
+        + '[timed out, NOT failed: no ' + Sess.Prompt + ' prompt yet after: '
+        + Cmd + ' (waited up to ' + IntToStr(Timeout) + ' ms; returns sooner '
+        + 'once output goes quiet). gdb is still busy or the inferior is running.';
+      if I < Cmds.Count - 1 then
+        Out_ := Out_ + ' The remaining ' + IntToStr(Cmds.Count - 1 - I)
+          + ' command(s) in this batch were NOT sent.';
+      Out_ := Out_ + LineEnding
+        + ' Continue with: debug_wait (block another N ms for the prompt), '
+        + 'debug_poll (grab buffered output now), debug_status (check state), '
+        + 'or debug_signal SIGINT (interrupt).]';
+      Break;
+    end;
   end;
   Result := MakeTextContent(WithStderrHint(Slot, Out_));
+end;
+
+function ToolDebugWait(AArgs: TJSONObject): TJSONObject;
+var
+  SID, Out_, Body: string;
+  Slot, Timeout: Integer;
+  Sess: TGdbSession;
+begin
+  SID := AArgs.Get('session_id', '');
+  if SID = '' then
+    Exit(MakeTextContent('Error: missing required parameter "session_id"'));
+  Slot := FindSlot(SID);
+  if Slot < 0 then
+    Exit(MakeTextContent('Error: session not found: ' + SID));
+
+  Sess := GSlots[Slot].Session;
+  if not Sess.IsRunning then
+    Exit(MakeTextContent('Error: gdb for session ' + SID + ' has exited'));
+
+  Timeout := AArgs.Get('timeout_ms', PromptTimeoutMs);
+  if Timeout <= 0 then Timeout := PromptTimeoutMs;
+
+  { Resume waiting for the prompt on a command debug_send left in flight.
+    Output buffered by the main loop since then is included. }
+  Out_ := Sess.WaitForPrompt(Timeout, PromptTickMs);
+
+  if Sess.LastPromptSeen then
+    Body := Out_ + LineEnding + '[reached ' + Sess.Prompt + ' prompt]'
+  else if not Sess.IsRunning then
+    Body := Out_ + LineEnding + '[gdb exited]'
+  else
+    Body := Out_ + LineEnding + LineEnding
+      + '[still working — not an error. No prompt yet after waiting up to '
+      + IntToStr(Timeout) + ' ms (returns sooner once output goes quiet). '
+      + 'Call debug_wait again to keep waiting, debug_poll to grab buffered '
+      + 'output without blocking, or debug_signal SIGINT to interrupt.]';
+
+  Result := MakeTextContent(WithStderrHint(Slot, Body));
 end;
 
 function ToolDebugPoll(AArgs: TJSONObject): TJSONObject;
@@ -862,11 +961,32 @@ begin
   Props := TJSONObject.Create;
   Props.Add('session_id', StrProp('Session ID returned by debug_start or winedbg_start'));
   Props.Add('commands',   StrArrayProp('Ordered gdb commands (e.g. "break main", "run", "next", "print x", "continue", "bt")'));
+  Props.Add('timeout_ms', IntProp('Optional hard ceiling (ms) to wait for each command''s '
+    + '"(gdb) " prompt. Default 10000. Raise it for slow commands like "attach". A command '
+    + 'that goes quiet for ~3 s returns sooner regardless.'));
   Req := TJSONArray.Create; Req.Add('session_id'); Req.Add('commands');
   Tools.Add(MakeTool('debug_send',
     'Send an ordered list of gdb commands. Each is sent and drained up to the '
     + 'next "(gdb) " prompt before the next is issued. Returns concatenated output. '
-    + 'If stderr buffered any bytes, a hint is appended.',
+    + 'If a command does not return to the prompt within the timeout (gdb still busy '
+    + 'or inferior running), the batch stops there and the response explains how to '
+    + 'recover (debug_status / debug_poll / debug_signal). If stderr buffered any '
+    + 'bytes, a hint is appended.',
+    Props, Req));
+
+  { debug_wait }
+  Props := TJSONObject.Create;
+  Props.Add('session_id', StrProp('Session ID'));
+  Props.Add('timeout_ms', IntProp('Hard ceiling (ms) to block waiting for the "(gdb) " prompt '
+    + 'this call. Default 10000. Returns sooner once output goes quiet.'));
+  Req := TJSONArray.Create; Req.Add('session_id');
+  Tools.Add(MakeTool('debug_wait',
+    'Resume waiting for the "(gdb) " prompt after a debug_send that timed out '
+    + '(command still running). Blocks up to timeout_ms, streaming any output '
+    + 'produced meanwhile into the result, and reports whether the prompt was '
+    + 'reached. A "timed out" result is NOT an error — call debug_wait again to '
+    + 'keep waiting, or debug_signal SIGINT to interrupt. Use debug_poll instead '
+    + 'to grab buffered output without blocking.',
     Props, Req));
 
   { debug_poll }
@@ -984,6 +1104,7 @@ begin
     else if Name_ = 'debug_break_at' then Res := ToolDebugBreakAt(Args)
     else if Name_ = 'debug_start'   then Res := ToolDebugStart(Args)
     else if Name_ = 'debug_send'    then Res := ToolDebugSend(Args)
+    else if Name_ = 'debug_wait'    then Res := ToolDebugWait(Args)
     else if Name_ = 'debug_poll'    then Res := ToolDebugPoll(Args)
     else if Name_ = 'debug_stderr'  then Res := ToolDebugStderr(Args)
     else if Name_ = 'debug_signal'  then Res := ToolDebugSignal(Args)
